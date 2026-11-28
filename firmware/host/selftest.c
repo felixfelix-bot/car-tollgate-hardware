@@ -324,6 +324,8 @@ int main(int argc, char **argv)
         check(ms.short_writes > 0, "the sink really did short-write");
         check(lg.stats.host_overrun_frames == ms.short_writes,
               "every short write became exactly one counted host overrun");
+        check(ms.writes > lg.stats.frames_written,
+              "a refused frame was retried by the NEXT record, not looped in place");
     }
 
     /* --------------------------------------------------------- 5. bus failure */
@@ -432,9 +434,17 @@ int main(int argc, char **argv)
         check(rc == 0, "the jittered capture finished");
         double rms = 0, pp = 0;
         imu_logger_jitter_us(&lg, &rms, &pp);
-        double interval = 1e6 / mode->odr_hz;
-        check_close(pp, (double)jit - interval, 2.0, "interval peak-to-peak");
-        check_close(rms, ((double)jit - interval) / 2.0, 2.0, "interval RMS");
+        /* the fake makes every second drain `jit` us late, so the intervals come
+         * out P-J, P+J, P-J, ... : mean P, peak-to-peak 2J, RMS J */
+        double period = 1e6 / mode->odr_hz;
+        check_close(lg.stats.interval_min_us, period - (double)jit, 2.0,
+                    "the early interval is one period minus the jitter");
+        check_close(lg.stats.interval_max_us, period + (double)jit, 2.0,
+                    "the late interval is one period plus the jitter");
+        check_close(pp, 2.0 * (double)jit, 2.0, "interval peak-to-peak is twice the jitter");
+        check_close(rms, (double)jit, 2.0, "interval RMS equals the jitter");
+        check_close(lg.stats.interval_sum_us / (double)lg.stats.interval_count, period, 1.0,
+                    "the mean interval is unchanged by symmetrical jitter");
     }
 
     /* ------------------------------------------------- 9. every mode's sequence */

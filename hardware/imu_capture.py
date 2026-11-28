@@ -542,7 +542,13 @@ def make_synthetic(mode: str = "A", seconds: float = 1.0, wheel_hz: float = 14.7
     samples[:, :3] = samples[:, :3] * G0
     header = CaptureHeader(
         fs_nominal=fs, mode=mode, accel_fsr_g=cfg["accel_fsr_g"],
-        gyro_fsr_dps=cfg["gyro_fsr_dps"],
+        # float() is not cosmetic: spec S5.2 types gyro_fsr_dps as a float
+        # ("15.625 ... 2000"), and a bare MODE_CONFIG int would be serialised as
+        # `2000` where the firmware writes `2000.0`. Two writers of the same
+        # recording would then produce different bytes, which is precisely what
+        # S5.2's "identical bytes" requirement forbids. Caught by
+        # tests/test_firmware_contract.py's cross-language byte comparison.
+        gyro_fsr_dps=float(cfg["gyro_fsr_dps"]),
         start_unix_ns=int(1_700_000_000 * 1e9), device=sensor,
         notes=dict(
             sensor=sensor, who_am_i=hex(WHO_AM_I[sensor]), i2c_addr="0x68",

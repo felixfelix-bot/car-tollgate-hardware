@@ -29,9 +29,9 @@ MODE    ?= M
 SECONDS ?= 60
 OUTDIR  ?= evidence/bench
 
-.PHONY: all test selftest bench clean
+.PHONY: all test selftest bench hdrdump clean
 
-all: $(BUILD)/selftest $(BUILD)/maintest
+all: $(BUILD)/selftest $(BUILD)/maintest $(BUILD)/hdrdump
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -41,6 +41,15 @@ $(BUILD)/selftest: $(CORE) $(HOSTLIB) host/selftest.c | $(BUILD)
 
 $(BUILD)/maintest: $(CORE) $(HOSTLIB) host/test_imu.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $(CORE) $(HOSTLIB) host/test_imu.c $(LDFLAGS)
+
+# The header writer alone, so the cross-language byte-parity test can call it
+# without linking the HAL.
+$(BUILD)/hdrdump: components/imu_capture/imu_contract.c components/imu_capture/imu_regs.c \
+                  host/hdrdump.c | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ components/imu_capture/imu_contract.c \
+	      components/imu_capture/imu_regs.c host/hdrdump.c $(LDFLAGS)
+
+hdrdump: $(BUILD)/hdrdump
 
 # Green only when every binary built AND the suite exited 0.
 test: $(BUILD)/maintest
