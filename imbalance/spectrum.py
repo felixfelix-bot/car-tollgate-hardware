@@ -112,10 +112,19 @@ class Spectrum:
         return float(self.freqs[-1])
 
     def peak_amplitude_at(self, f_hz: float, half_width_hz: Optional[float] = None) -> float:
-        """Max amplitude within a band — robust to a tone falling between bins."""
+        """Scalloping-corrected amplitude of the strongest bin within a band.
+
+        Robust to a tone falling between bins: the strongest bin's own value is
+        returned through `_refine_peak`, so the number is the tone's amplitude and
+        not the window's response at that bin.
+        """
         hw = self.df if half_width_hz is None else float(half_width_hz)
         m = (self.freqs >= f_hz - hw) & (self.freqs <= f_hz + hw)
-        return float(np.max(self.amp[m])) if m.any() else 0.0
+        if not m.any():
+            return 0.0
+        idx = np.nonzero(m)[0]
+        j = int(idx[int(np.argmax(self.amp[idx]))])
+        return _refine_peak(self.freqs, self.amp, j)[1]
 
     def _floor(self) -> np.ndarray:
         """Local noise floor in **dB** (the 25th percentile of the local spectrum).
@@ -163,14 +172,23 @@ class Spectrum:
         Quoting the floor in the sensor's own units is what lets a reader check
         the measurement against a datasheet noise density (spec §3.4.1 gives
         65 ug/sqrt(Hz) for the carrier part, 300 for the bench part).
+
+        The reference statistic is a low percentile (robust against a tone's own
+        leakage, see `_floor`), which for a chi-square-distributed noise bin sits
+        about ``0.674 * sigma`` **below** the mean noise level.  That offset is
+        added back here, from the *measured* spread, so this number is comparable
+        to a datasheet density.  Peak heights and the detection limit keep the
+        raw percentile reference, which makes them conservative by the same
+        amount — deliberately, and stated in the report.
         """
-        floor_db = self._floor()
+        floor_db, spread_db = self._noise()
         if hi is None:
             hi = self.fmax()
         m = (self.freqs > max(lo, self.df)) & (self.freqs <= hi)
         if not m.any():
             return 0.0
-        amp_floor = float(np.median(10.0 ** (floor_db[m] / 20.0)))
+        corr = 0.674 * float(spread_db[m][0])
+        amp_floor = float(np.median(10.0 ** ((floor_db[m] + corr) / 20.0)))
         return amp_floor / math.sqrt(self.enbw_hz)
 
     def residual_db(self) -> Tuple[np.ndarray, np.ndarray]:
@@ -296,10 +314,11 @@ class Spectrum:
         out: List[Peak] = []
         for i in accepted:
             prom = float(db[i] - floor[i])
+            freq_ref, amp_flat = _refine_peak(self.freqs, amp, i)
             out.append(Peak(
                 freq_hz=float(self.freqs[i]),
-                freq_refined_hz=_refine(self.freqs, amp, i),
-                amplitude=float(amp[i]),
+                freq_refined_hz=freq_ref,
+                amplitude=amp_flat,
                 snr_db=prom,
                 sigma=float(prom / spread[i]),
                 prominence_db=float(prom),
@@ -331,14 +350,46 @@ def _refine(freqs: np.ndarray, amp: np.ndarray, i: int) -> float:
     """Parabolic interpolation of the log amplitude around a peak, sub-bin."""
     if i <= 0 or i >= amp.size - 1:
         return float(freqs[i])
-    y0, y1, y2 = (20.0 * math.log10(max(amp[j], 1e-300)) for j in (i - 1, i, i + 1))
+    y0, y1, y2 = (20.0 * math.log10(max(float(amp[j]), 1e-150))
+                  for j in (i - 1, i, i + 1))
     denom = (y0 - 2.0 * y1 + y2)
     if denom == 0:
         return float(freqs[i])
     delta = 0.5 * (y0 - y2) / denom
     if abs(delta) > 1.0:
         return float(freqs[i])
+    if denom > 0:
+        return float(freqs[i])          # a local *minimum*, not a peak
     return float(freqs[i] + delta * (freqs[1] - freqs[0]))
+
+
+def _refine_peak(freqs: np.ndarray, amp: np.ndarray, i: int) -> Tuple[float, float]:
+    """``(refined_freq, flat_amplitude)`` for the peak at bin ``i``.
+
+    Two corrections in one place, because they are only valid together:
+
+    * **frequency** — parabolic interpolation of the log amplitude gives the
+      sub-bin position, so a tone need not sit on a bin to be located precisely;
+    * **amplitude** — a Hann window's coherent gain is only correct for a
+      bin-centred tone, and a tone half a bin off reads **1.42 dB (15 %) low**
+      ("scalloping loss").  Interpolating the main lobe in the log-power domain
+      removes almost all of it: worst case at half a bin is +4 %, and it is exact
+      at bin centre.  Without this, every off-bin amplitude in the report would be
+      silently low by up to 15 %.
+    """
+    if i <= 0 or i >= amp.size - 1:
+        return float(freqs[i]), float(amp[i])
+    y0, y1, y2 = (20.0 * math.log10(max(float(amp[j]), 1e-150))
+                  for j in (i - 1, i, i + 1))
+    denom = y0 - 2.0 * y1 + y2
+    if denom == 0:
+        return float(freqs[i]), float(amp[i])
+    delta = 0.5 * (y0 - y2) / denom
+    if abs(delta) > 1.0:
+        return float(freqs[i]), float(amp[i])
+    freq = float(freqs[i] + delta * (freqs[1] - freqs[0]))
+    log_amp = y1 - 0.25 * (y0 - y2) * delta
+    return freq, float(10.0 ** (log_amp / 20.0))
 
 
 def choose_nperseg(n: int, fs: float, target_averages: int = 8,

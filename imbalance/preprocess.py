@@ -104,13 +104,32 @@ class Biquad:
 
 @dataclass
 class DigitalChain:
-    """A cascade of biquads applied zero-phase (forward-backward)."""
+    """A cascade of biquads applied zero-phase (forward-backward).
+
+    Forward-backward filtering squares the magnitude response, so an ``n``-th
+    order cascade behaves as an order-``2n`` filter **and its effective -3 dB
+    point moves away from the passband** by a factor of
+    ``K = (sqrt(2) - 1) ** (-1 / (2n))`` (1.117 for ``n = 4``): a 4th-order
+    low-pass designed at 150 Hz is really -3 dB at 134 Hz.  ``cutoff_hz`` here is
+    always the **effective** value, and the biquads are designed at the
+    pre-compensated frequency so the two agree — otherwise every "150 Hz
+    band-limit" in the report would be a 134 Hz one, which is exactly the kind of
+    silent bias this pipeline is supposed to be free of.  (`scipy.signal.filtfilt`
+    has the same trap; it is the reason its users are told to halve the order.)
+    """
 
     sections: List[Biquad]
     kind: str
     cutoff_hz: float
     order: int
     pad_frac: float = 0.05
+    #: the frequency the biquads were actually designed at (see the class doc);
+    #: equals ``cutoff_hz`` only when no forward-backward compensation applies
+    design_cutoff_hz: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not self.design_cutoff_hz:
+            self.design_cutoff_hz = float(self.cutoff_hz)
 
     def apply(self, x: np.ndarray, fs: float) -> np.ndarray:
         """Zero-phase filtering.
@@ -157,14 +176,25 @@ class DigitalChain:
         return 20.0 * np.log10(np.maximum(g, 1e-300))
 
 
+def effective_corner_k(order: int) -> float:
+    """``K``: multiply the design cutoff by this to get the effective -3 dB point."""
+    return float((math.sqrt(2.0) - 1.0) ** (-1.0 / (2 * order)))
+
+
 def make_lowpass(fc: float, fs: float, order: int = 4) -> DigitalChain:
-    return DigitalChain([Biquad.lowpass(fc, fs, q) for q in butterworth_qs(order)],
-                        kind="lowpass", cutoff_hz=float(fc), order=order)
+    """Zero-phase low-pass whose **effective** -3 dB point is ``fc``."""
+    design = float(fc) * effective_corner_k(order)
+    return DigitalChain([Biquad.lowpass(design, fs, q) for q in butterworth_qs(order)],
+                        kind="lowpass", cutoff_hz=float(fc), order=order,
+                        design_cutoff_hz=design)
 
 
 def make_highpass(fc: float, fs: float, order: int = 4) -> DigitalChain:
-    return DigitalChain([Biquad.highpass(fc, fs, q) for q in butterworth_qs(order)],
-                        kind="highpass", cutoff_hz=float(fc), order=order)
+    """Zero-phase high-pass whose **effective** -3 dB point is ``fc``."""
+    design = float(fc) / effective_corner_k(order)
+    return DigitalChain([Biquad.highpass(design, fs, q) for q in butterworth_qs(order)],
+                        kind="highpass", cutoff_hz=float(fc), order=order,
+                        design_cutoff_hz=design)
 
 
 # --------------------------------------------------------------------------- config
@@ -247,20 +277,33 @@ def _unwrap_us(t_us: np.ndarray) -> Tuple[np.ndarray, int, bool]:
     rotation policy would wrap.  Reconstructing the wrap is strictly better than
     analysing a file whose timebase runs backwards, so it is done here and
     reported (`time_wrapped`).
+
+    A wrap step is a *large negative* jump — at the overflow it moves back by
+    nearly the whole range — whereas dropped frames scatter the smaller steps
+    positively.  So the repair adds ``2**32`` to the wrap steps only.  Returns
+    ``(t_us_float64, non_monotonic_step_count, wrapped)``.
     """
     t = np.asarray(t_us, dtype=np.float64)
     if t.size < 2:
         return t, 0, False
-    bad = int(np.count_nonzero(np.diff(t) < 0))
-    wrapped = False
-    if bad:
-        step = np.diff(t)
-        pos = step[step > 0]
-        big = float(np.median(pos)) if pos.size else 0.0
-        if big > 0 and np.all((np.abs(step) < 2 ** 31)):
-            t = np.concatenate([[t[0]], t[0] + np.cumsum(np.where(step < 0, step + 2 ** 32, step))])
-            wrapped = True
-    return t, bad, wrapped
+    step = np.diff(t)
+    neg = step <= 0              # zero steps are duplicated frames: also bad
+    bad = int(np.count_nonzero(neg))
+    if not bad:
+        return t, 0, False
+    pos = step[~neg]
+    typical = float(np.median(pos)) if pos.size else 0.0
+    if typical > 0:
+        # a wrap is a backward jump of nearly the whole 2**32 range; smaller
+        # negative steps are duplicate/out-of-order frames, which are *not*
+        # repaired here (they are counted and warned about instead)
+        wrap = neg & (step < -0.5 * 2 ** 32)
+        n_wrap = int(np.count_nonzero(wrap))
+        if n_wrap and np.all((step[~wrap] < 1e6) & (step[~wrap] > -typical * 10)):
+            t = np.concatenate([[t[0]],
+                                t[0] + np.cumsum(np.where(wrap, step + 2 ** 32, step))])
+            return t, bad, True
+    return t, bad, False
 
 
 def _resample_uniform(t: np.ndarray, cols: Dict[str, np.ndarray], fs: float
@@ -298,19 +341,43 @@ def preprocess(rec, cfg: Optional[PreprocessConfig] = None) -> PreprocessResult:
         warnings.append("uint32 timestamp counter wrapped; timebase reconstructed "
                         "(spec S6 says a capture must not outlive the 71.6 min wrap)")
     if non_mono:
-        warnings.append(f"{non_mono} non-monotonic timestamp steps (repaired)")
+        warnings.append(f"{non_mono} non-monotonic timestamp step(s) (duplicated or "
+                        f"out-of-order frames); the uniform resample tolerates them, but "
+                        f"the timebase across those points is approximate")
 
     # work in seconds from here on: µs only mattered for the unwrap
     t_s = t_us / 1e6
+    span_s = float(t_s[-1] - t_s[0]) if n_in > 1 else 0.0
+    # Frame-rate estimate.  The spec's worked example uses (n-1)/elapsed and the
+    # pipeline does too *when the capture is complete*; but that formula
+    # underestimates the rate as soon as frames were dropped, because the elapsed
+    # time still spans the missing ones.  So the sequence counter is preferred
+    # where it is available (spec S8.1: "the seq counter gives the true drop
+    # count"), cross-checked against fs_nominal, and the timestamp-derived value
+    # is the last resort.
+    nominal = float(hdr.fs_nominal or 0.0)
+    seq = np.asarray(rec.seq)
+    implied = n_in
+    if seq.size > 1:
+        span_seq = int(round(float(((int(seq[-1]) - int(seq[0])) + 1) % 65536)))
+        if span_seq >= n_in:
+            implied = span_seq
     raw_fs = 0.0
-    if n_in > 1 and t_s[-1] > t_s[0]:
-        raw_fs = (n_in - 1) / float(t_s[-1] - t_s[0])
+    if span_s > 0:
+        if implied > n_in:
+            # frames are missing: the elapsed time still spans them, so the
+            # timestamp-only rate is biased low by (implied/n)
+            raw_fs = implied / span_s
+            warnings.append(f"{implied - n_in} frames are missing from this capture "
+                            f"(sequence counter); the rate is taken from the counter "
+                            f"so the drop does not bias the frequency axis")
+        else:
+            raw_fs = (n_in - 1) / span_s        # spec S8.1's own formula
     if raw_fs <= 0:
-        raw_fs = float(hdr.fs_nominal) or 0.0
+        raw_fs = nominal
     if raw_fs <= 0:
         raise ValueError("cannot determine a sample rate from the timestamps or header")
     fs = raw_fs
-    nominal = float(hdr.fs_nominal or 0.0)
     if nominal and abs(fs - nominal) / nominal > 0.01:
         warnings.append(f"achieved rate {fs:.3f} Hz differs from fs_nominal "
                         f"{nominal:.3f} Hz by >1 %; using the timestamps (spec S8.1)")

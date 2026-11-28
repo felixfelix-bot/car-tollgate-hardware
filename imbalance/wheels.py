@@ -231,6 +231,20 @@ def candidate_corners(
                     f"frequency (spec S7.3). Peak sits on the 1x of all of them."))
     if len(winners) == 1:
         w = winners[0]
+        if side_known and w.side in ("L", "R") and w.side != side:
+            # Frequency and phase disagree: both are model-based (the phase sign
+            # depends on the mounting convention recorded in notes.mounting), but
+            # they are independent evidence, so a disagreement must be reported
+            # rather than averaged away or silently ignored.
+            return CornerResolution(
+                corner=w.position, confidence="low", candidates=[w],
+                side_known=side, side_confidence="medium",
+                reason=(f"only this corner's rotation frequency matches the peak, BUT the "
+                        f"ay/az phase signature says side {side} while this corner is on "
+                        f"side {w.side}. Frequency wins because the phase sign depends on "
+                        f"the mounting convention in notes.mounting (spec S7.2), which is "
+                        f"a documented assumption — check that convention before trusting "
+                        f"either"))
         if len(wheels) == 1:
             # A single supplied wheel cannot be "localised": there was nothing to
             # choose between, so the match is a consistency check, not an

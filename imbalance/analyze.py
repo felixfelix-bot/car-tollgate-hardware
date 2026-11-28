@@ -123,6 +123,10 @@ def _build_parser() -> argparse.ArgumentParser:
     g.add_argument("--rotational-channel", default=None, metavar="CHANNEL[:UNIT]",
                    help="a rate channel in the capture (e.g. gz:deg) to derive speed from: "
                         "v = omega * r")
+    g.add_argument("--rotational-radius-m", type=float, default=None,
+                   help="the radius the --rotational-channel rotates about, metres. "
+                        "Required with --rotational-channel: for a yaw rate it is the "
+                        "turn radius, and it cannot be inferred from the capture")
     g.add_argument("--exclude-order", action="append", default=[], type=int,
                    help="rotation order known to be contaminated (e.g. 3): reported but "
                         "not used for the verdict")
@@ -188,7 +192,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         diag = analyze_recording(
             rec, wheels=wheels or None, speed_mps=args.speed,
-            rotational_channel=channel, axes=tuple(a.strip() for a in args.axes.split(",")),
+            rotational_channel=channel,
+            rotational_radius_m=args.rotational_radius_m,
+            axes=tuple(a.strip() for a in args.axes.split(",")),
             primary_axis=args.axis, fmax=args.fmax, top_n=args.top,
             min_prominence_db=args.prominence_db, window=args.window,
             method=args.method, target_averages=args.averages, cfg=cfg,

@@ -208,38 +208,59 @@ class SpeedResolution:
 
 
 def _gyro_channel_speed(res: PreprocessResult, name: str, scale: float,
-                        wheels: Sequence[WheelSpec]) -> Optional[SpeedResolution]:
-    """Speed from a rate channel: ``omega`` -> ``v = omega * r`` (rigid-body yaw).
+                        wheels: Sequence[WheelSpec],
+                        radius_m: Optional[float] = None,
+                        raw: Optional[Dict[str, np.ndarray]] = None
+                        ) -> Optional[SpeedResolution]:
+    """Speed from a rate channel via rigid-body rotation: ``v = omega * R``.
 
     ``scale`` converts the channel's stored unit to rad/s (gyro is deg/s per the
-    contract, so 2*pi/360).  The effective radius uses the supplied wheels'
-    diameters (mean if they differ) and is reported, because ``v = omega*r`` is
-    exact only for a known, constant reference.
+    contract, so 2*pi/360).  ``R`` is **not** derivable from the capture: for a
+    yaw rate it is the turn radius, for a wheel-mounted rate sensor it would be
+    the wheel radius, and the two differ by orders of magnitude.  So ``R`` is a
+    required argument and its absence is a *refusal*, not a default — quietly
+    substituting a wheel diameter here would produce a plausible speed that is
+    wrong by a factor of several, which is exactly the class of error this
+    pipeline exists to avoid.
+
+    The channel is read from the **raw** capture (`raw`), not from the
+    preprocessed one: preprocessing removes the per-axis DC offset, and on a rate
+    channel the DC *is* the steady turn — exactly the part that carries the speed.
     """
-    if name not in res.signals:
+    if not radius_m or radius_m <= 0:
         return None
+    source = raw if raw is not None else res.signals
+    if name not in source:
+        return None
+    r = float(radius_m)
+    omega = np.asarray(source[name], dtype=np.float64) * float(scale)
+    if omega.size == 0 or not np.all(np.isfinite(omega)):
+        return None
+    # The derivation v = omega*R is a *steady-state* relation, so it is only
+    # meaningful while the rotation rate keeps one sign.  If the channel swings
+    # both ways (a weave, a slalom, or just noise around zero) the average turn
+    # rate is not a speed and the honest answer is to refuse rather than to report
+    # a number derived from an invalid model.
+    sign_consistency = float(np.mean(np.sign(omega) == np.sign(np.median(omega))))
+    if sign_consistency < 0.9:
+        return None
+    mean_v = float(np.mean(np.abs(omega)) * r)
+    if mean_v <= 0.5 or not np.isfinite(mean_v):
+        return None
+    # The wheel's rotation frequency follows from the speed and the *tyre*
+    # diameter — not from the turn radius, which only relates speed to yaw rate.
     ds = [w.diameter_m for w in wheels if w.diameter_m and w.diameter_m > 0]
-    if not ds:
-        return None
-    r = float(np.mean(ds)) / 2.0
-    omega = np.asarray(res.signals[name], dtype=np.float64) * float(scale)
-    v = omega * r
-    if not np.all(np.isfinite(v)) or v.size == 0:
-        return None
-    v = v - np.mean(v) + abs(float(np.mean(v)))       # sign convention is unknown
-    v = np.clip(v, 0.0, None)
-    mean_v = float(np.mean(v))
-    spread = (float(np.max(v)) - float(np.min(v))) / mean_v if mean_v > 0 else math.inf
-    if mean_v <= 0.5 or spread > 1.0:
-        return None
+    f_rot = mean_v / (math.pi * float(np.mean(ds))) if ds else None
     return SpeedResolution(
         speed_mps=mean_v,
         source=f"rotational channel {name!r} scaled x{scale:g} rad/s -> v = omega*r "
-               f"(r = {r:.4f} m from the supplied wheel diameters)",
-        f_rot_hz=mean_v / (math.pi * 2.0 * r) if r > 0 else None,
+               f"(r = {r:.4f} m supplied as the rotation radius)",
+        f_rot_hz=f_rot,
         f_rot_confidence="low",
-        notes=[f"assumes a rigid-body yaw/roll about a {2 * r:.3f} m reference; "
-               f"variation over the run was {spread * 100:.0f} % of the mean"])
+        notes=[f"assumes rigid-body rotation about a {r:.3f} m radius; the channel's "
+               f"sign convention is not recoverable from one channel, so this is a "
+               f"speed *magnitude*, valid only while the rotation stays one-signed "
+               f"(held for {sign_consistency * 100:.0f} % of the run here)"])
 
 
 def _channel_implied_speed(res: PreprocessResult, wheels: Sequence[WheelSpec],
@@ -299,14 +320,25 @@ def resolve_speed(
     speed_mps: Optional[float],
     rotational_channel: Optional[Tuple[str, float]],
     dominant_hz: Optional[float],
+    raw_channels: Optional[Dict[str, np.ndarray]] = None,
+    rotational_radius_m: Optional[float] = None,
 ) -> SpeedResolution:
     notes: List[str] = []
     if rotational_channel:
-        g = _gyro_channel_speed(res, rotational_channel[0], rotational_channel[1], wheels)
+        g = _gyro_channel_speed(res, rotational_channel[0], rotational_channel[1],
+                                wheels, radius_m=rotational_radius_m,
+                                raw=raw_channels)
         if g:
             return g
-        notes.append(f"rotational channel {rotational_channel[0]!r} was unusable "
-                     f"(missing channel, empty signal, or non-stationary)")
+        if not rotational_radius_m:
+            notes.append(f"rotational channel {rotational_channel[0]!r} was given but no "
+                         f"rotation radius was, so no speed could be derived from it: "
+                         f"v = omega*R needs R, and R is not derivable from the capture "
+                         f"(a yaw radius and a wheel radius differ by orders of "
+                         f"magnitude). Supply rotational_radius_m / --rotational-radius-m")
+        else:
+            notes.append(f"rotational channel {rotational_channel[0]!r} was unusable "
+                         f"(missing channel, empty signal, or too close to zero)")
     if speed_mps is not None:
         ds = [w.diameter_m for w in wheels if w.diameter_m and w.diameter_m > 0]
         f_rot = float(speed_mps) / (math.pi * float(np.mean(ds))) if ds else None
@@ -424,6 +456,7 @@ def analyze_recording(
     wheels: Optional[Sequence[WheelSpec]] = None,
     speed_mps: Optional[float] = None,
     rotational_channel: Optional[Tuple[str, float]] = None,
+    rotational_radius_m: Optional[float] = None,
     axes: Sequence[str] = ("ax", "ay", "az"),
     primary_axis: str = "az",
     fmax: Optional[float] = None,
@@ -468,7 +501,10 @@ def analyze_recording(
         count = int(nw.get("count") or 4)
         if dia:
             wheel_list = default_wheels(corner=corner, diameter_m=float(dia), count=count)
-    speed = resolve_speed(res, wheel_list, speed_mps, rotational_channel, dom_hz)
+    raw_channels = {a: np.asarray(rec.axis(a), dtype=np.float64) for a in rec.axes}
+    speed = resolve_speed(res, wheel_list, speed_mps, rotational_channel, dom_hz,
+                          raw_channels=raw_channels,
+                          rotational_radius_m=rotational_radius_m)
     f_rot = speed.f_rot_hz
     notes: List[str] = list(speed.notes)
     if not wheel_list:
@@ -546,6 +582,7 @@ def analyze_recording(
                 for w in wheel_list],
         per_corner=_per_corner(spec, wheel_list, speed.speed_mps),
         peaks=peak_diags, dominant=dominant, orders=orders,
+        contaminated_orders=[int(c) for c in contaminated],
         side=None, warnings=res.warnings,
         quality=dict(
             achieved_fs=res.fs, fs_nominal=float(rec.header.fs_nominal or 0.0),
@@ -626,9 +663,16 @@ def compute_spectra(res: PreprocessResult, axes: Sequence[str] = ("ax", "ay", "a
     anything: two spectra with different resolutions cannot be phase-compared
     bin for bin.
     """
+    gyro_only = {"gx", "gy", "gz"}
     if primary_axis not in res.signals:
         raise ValueError(f"axis {primary_axis!r} is not in the capture "
                          f"({', '.join(res.signals)})")
+    if primary_axis in gyro_only:
+        raise ValueError(f"axis {primary_axis!r} is a gyroscope channel; this pipeline "
+                         f"diagnoses wheel imbalance from the accelerometer axes "
+                         f"(spec S7.2 puts the primary imbalance signal on az). A rate "
+                         f"channel is accepted as a rotation reference via "
+                         f"rotational_channel, not as the diagnosed axis.")
     out: Dict[str, Spectrum] = {}
     seg: Optional[int] = None
     order = [primary_axis] + [a for a in axes if a != primary_axis]
@@ -762,5 +806,6 @@ def _headline(dominant: Optional[PeakDiagnosis], res: PreprocessResult,
         parts.append(f"orders {sorted(contaminated)} excluded at the caller's request")
     parts.append(f"confidence {dominant.confidence}")
     if res.mode:
-        parts.append(f"mode {res.mode} / band 0-{res.band_hz:.0f} Hz")
+        parts.append(f"mode {res.mode} / band "
+                     + (f"0-{res.band_hz:.0f} Hz" if res.band_hz else "unrecorded"))
     return "; ".join(parts)
